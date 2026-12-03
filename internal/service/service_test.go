@@ -19,8 +19,9 @@ func setup(t *testing.T) (*store.Store, *[]string) {
 		Root:           filepath.Join(dir, "data"),
 		AuthorizedKeys: filepath.Join(dir, "ak"),
 		Bin:            "/usr/local/bin/stabbur",
+		Server:         store.Config{Host: "git.example.com"},
 	}
-	must(t, st.Init(store.Config{Host: "git.example.com"}))
+	must(t, st.Init())
 	must(t, st.AddUser("root", []sshkey.Key{key(t)}))
 	must(t, st.SetAdmin("root", true))
 	must(t, st.AddUser("alice", []sshkey.Key{key(t)}))

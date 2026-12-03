@@ -18,8 +18,9 @@ func newStore(t *testing.T) *Store {
 		Root:           filepath.Join(dir, "data"),
 		AuthorizedKeys: filepath.Join(dir, "home", ".ssh", "authorized_keys"),
 		Bin:            "/usr/local/bin/stabbur",
+		Server:         Config{Host: "git.example.com"},
 	}
-	if err := s.Init(Config{Host: "git.example.com"}); err != nil {
+	if err := s.Init(); err != nil {
 		t.Fatal(err)
 	}
 	return s
@@ -227,9 +228,9 @@ func TestSyncAuthorizedKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := AuthorizedKeysHeader +
-		`command="/usr/local/bin/stabbur --root ` + s.Root + ` serve alice",restrict,pty ` + a1.String() + "\n" +
-		`command="/usr/local/bin/stabbur --root ` + s.Root + ` serve alice",restrict,pty ` + a2.String() + "\n" +
-		`command="/usr/local/bin/stabbur --root ` + s.Root + ` serve bob",restrict,pty ` + b.String() + "\n"
+		`command="/usr/local/bin/stabbur serve alice",restrict,pty ` + a1.String() + "\n" +
+		`command="/usr/local/bin/stabbur serve alice",restrict,pty ` + a2.String() + "\n" +
+		`command="/usr/local/bin/stabbur serve bob",restrict,pty ` + b.String() + "\n"
 	if string(data) != want {
 		t.Fatalf("authorized_keys:\n%s\nwant:\n%s", data, want)
 	}
@@ -238,9 +239,20 @@ func TestSyncAuthorizedKeys(t *testing.T) {
 		t.Fatalf("mode %v", fi.Mode())
 	}
 
+	s.ConfigPath = "/opt/stabbur/stabbur.conf"
+	must(t, s.SyncAuthorizedKeys())
+	data, _ = os.ReadFile(s.AuthorizedKeys)
+	if !strings.Contains(string(data), `command="/usr/local/bin/stabbur --config /opt/stabbur/stabbur.conf serve bob",restrict,pty `) {
+		t.Fatalf("custom config path not in forced command:\n%s", data)
+	}
+
 	s.Bin = `/usr/bin/x" evil`
 	if err := s.SyncAuthorizedKeys(); err == nil {
 		t.Fatal("unsafe binary path accepted")
+	}
+	s.Bin, s.ConfigPath = "/usr/local/bin/stabbur", "/etc/x y.conf"
+	if err := s.SyncAuthorizedKeys(); err == nil {
+		t.Fatal("unsafe config path accepted")
 	}
 }
 

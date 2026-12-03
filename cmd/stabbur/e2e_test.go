@@ -19,7 +19,7 @@ import (
 const fakeSSH = `#!/bin/sh
 # Called by git as: fake-ssh [options] host command
 eval "remote_cmd=\${$#}"
-line=$(grep -F " $FAKE_SSH_KEY" "$STABBUR_AUTHORIZED_KEYS") || { echo "Permission denied (publickey)." >&2; exit 255; }
+line=$(grep -F " $FAKE_SSH_KEY" "$AK_FILE") || { echo "Permission denied (publickey)." >&2; exit 255; }
 forced=$(printf '%s\n' "$line" | sed -n 's/^command="\([^"]*\)".*/\1/p')
 SSH_ORIGINAL_COMMAND="$remote_cmd" exec sh -c "$forced"
 `
@@ -31,6 +31,7 @@ type env struct {
 	root string
 	ak   string
 	ssh  string
+	conf string
 }
 
 func setupEnv(t *testing.T) *env {
@@ -47,12 +48,25 @@ func setupEnv(t *testing.T) *env {
 	if err := os.WriteFile(e.ssh, []byte(fakeSSH), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	e.conf = e.writeConfig("data", "authorized_keys")
 	return e
+}
+
+// writeConfig writes a stabbur.conf for a data directory and authorized_keys
+// file (relative to the test directory) and returns its path.
+func (e *env) writeConfig(data, ak string) string {
+	e.root, e.ak = filepath.Join(e.dir, data), filepath.Join(e.dir, "home", ak)
+	conf := filepath.Join(e.dir, data+".conf")
+	content := "host = \"git.test\"\ndata_dir = \"" + e.root + "\"\nauthorized_keys = \"" + e.ak + "\"\n"
+	if err := os.WriteFile(conf, []byte(content), 0o600); err != nil {
+		e.t.Fatal(err)
+	}
+	return conf
 }
 
 func (e *env) environ(extra ...string) []string {
 	return append(append(os.Environ(), extra...),
-		"STABBUR_AUTHORIZED_KEYS="+e.ak, "STABBUR_NO_SYSLOG=1",
+		"AK_FILE="+e.ak, "STABBUR_NO_SYSLOG=1",
 		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
 		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com",
 		"GIT_SSH="+e.ssh, "GIT_SSH_VARIANT=simple", "GIT_TERMINAL_PROMPT=0")
@@ -60,7 +74,7 @@ func (e *env) environ(extra ...string) []string {
 
 // host runs stabbur directly, as the git user on the host would.
 func (e *env) host(stdin string, args ...string) res {
-	cmd := exec.Command(e.bin, append([]string{"--root", e.root}, args...)...)
+	cmd := exec.Command(e.bin, append([]string{"--config", e.conf}, args...)...)
 	cmd.Env = e.environ()
 	cmd.Stdin = strings.NewReader(stdin)
 	out, err := cmd.CombinedOutput()
@@ -114,9 +128,10 @@ func TestEndToEnd(t *testing.T) {
 	e := setupEnv(t)
 	rootKey, aliceKey, aliceKey2 := testkeys.Ed25519("root@laptop"), testkeys.Ed25519("alice@laptop"), testkeys.Ed25519("alice@desktop")
 
-	ok(t, e.host(rootKey+"\n", "init", "--host", "git.test", "--admin", "root"))
+	ok(t, e.host(rootKey+"\n", "init", "--admin", "root"))
+	fails(t, e.host(aliceKey+"\n", "init", "--admin", "alice"), "already users")
 	ak, _ := os.ReadFile(e.ak)
-	if !strings.Contains(string(ak), `command="`+e.bin+" --root "+e.root+` serve root",restrict,pty ssh-ed25519`) {
+	if !strings.Contains(string(ak), `command="`+e.bin+" --config "+e.conf+` serve root",restrict,pty ssh-ed25519`) {
 		t.Fatalf("authorized_keys:\n%s", ak)
 	}
 
@@ -212,5 +227,31 @@ func TestEndToEnd(t *testing.T) {
 	// Host CLI works with full rights.
 	if out := ok(t, e.host("", "user", "list")); !strings.Contains(out, "root  admin") {
 		t.Fatalf("host user list:\n%s", out)
+	}
+
+	// Backup without [backup] configured needs --output.
+	fails(t, e.host("", "backup"), "no [backup] in the configuration")
+	archive := filepath.Join(e.dir, "backup.tar.gz")
+	if out := ok(t, e.host("", "backup", "--output", archive)); !strings.Contains(out, "3 repositories") {
+		t.Fatalf("backup:\n%s", out)
+	}
+
+	// Restore into a fresh server (new data directory and authorized_keys)
+	// and clone from it with the old key.
+	e.conf = e.writeConfig("data2", "authorized_keys2")
+	if out := ok(t, e.host("", "restore", archive)); !strings.Contains(out, "restored 3 repositories") {
+		t.Fatalf("restore:\n%s", out)
+	}
+	restored := filepath.Join(e.dir, "restored-api")
+	ok(t, e.git(rootKey, e.dir, "clone", "git@git.test:ggid/api.git", restored))
+	if b, _ := os.ReadFile(filepath.Join(restored, "main.go")); string(b) != "package main\n" {
+		t.Fatalf("restored content %q", b)
+	}
+	if out := ok(t, e.sshCmd(rootKey, "repos", "")); !strings.Contains(out, "secret") || !strings.Contains(out, "infra") {
+		t.Fatalf("repos after restore:\n%s", out)
+	}
+	fails(t, e.host("", "restore", archive), "already has users or repositories")
+	if _, err := os.Stat(filepath.Join(e.root, "stabbur.conf.from-backup")); err != nil {
+		t.Fatal("backed-up config not saved next to the data")
 	}
 }

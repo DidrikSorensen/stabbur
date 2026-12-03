@@ -1,0 +1,91 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  stabbur backup storage, created by "stabbur setup": a private, encrypted,
+  versioned bucket with an expiry rule, and an IAM user that can only upload
+  to it. Deleting this stack removes the user; the bucket and backups are kept.
+
+Parameters:
+  BucketName:
+    Type: String
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    Description: Name of the new bucket.
+  RetentionDays:
+    Type: Number
+    MinValue: 1
+    Default: 90
+    Description: Days a backup is kept before S3 expires it.
+
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: {Ref: BucketName}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      # Versioning keeps overwritten objects, so a leaked upload key cannot
+      # destroy existing backups by writing over them.
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-backups
+            Status: Enabled
+            ExpirationInDays: {Ref: RetentionDays}
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - Id: remove-expired-delete-markers
+            Status: Enabled
+            ExpiredObjectDeleteMarker: true
+
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: {Ref: Bucket}
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - {"Fn::GetAtt": [Bucket, Arn]}
+              - {"Fn::Sub": "${Bucket.Arn}/*"}
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+
+  # Write-only: it can upload, but not list, read, delete or change anything.
+  UploadUser:
+    Type: AWS::IAM::User
+    Properties:
+      Policies:
+        - PolicyName: stabbur-backup-upload-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - "s3:PutObject"
+                  - "s3:AbortMultipartUpload"
+                Resource: {"Fn::Sub": "${Bucket.Arn}/*"}
+
+Outputs:
+  BucketName:
+    Value: {Ref: Bucket}
+  UserName:
+    Value: {Ref: UploadUser}

@@ -1,6 +1,5 @@
-// Package store keeps stabbur's state as plain files under one root directory:
+// Package store keeps stabbur's state as plain files under one data directory:
 //
-//	<root>/config            host=..., user=..., port=...
 //	<root>/admins            one admin user name per line
 //	<root>/access.conf       "<repo-pattern> <user|*> <read|write>" per line
 //	<root>/users/<name>.keys public keys of a user, one per line
@@ -24,7 +23,6 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -72,7 +70,7 @@ type Rule struct {
 	Level   Level
 }
 
-// Config is the content of <root>/config.
+// Config holds the server settings needed for clone URLs (from stabbur.conf).
 type Config struct {
 	Host    string // host name in clone URLs
 	SSHUser string // system user git connects as
@@ -84,28 +82,30 @@ var (
 	ErrExists   = errors.New("already exists")
 )
 
-var safePathRe = regexp.MustCompile(`^/[A-Za-z0-9/._-]+$`)
+var (
+	safePathRe = regexp.MustCompile(`^/[A-Za-z0-9/._-]+$`)
+	branchRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$`)
+)
 
 // Store is a stabbur data directory.
 type Store struct {
 	Root           string // data directory
 	AuthorizedKeys string // authorized_keys file managed by SyncAuthorizedKeys
 	Bin            string // absolute path of the stabbur binary used in forced commands
+	ConfigPath     string // passed as --config in forced commands; empty for the default
+	Server         Config // host, user and port for clone URLs
 }
 
 func (s *Store) path(p ...string) string {
 	return filepath.Join(append([]string{s.Root}, p...)...)
 }
 
-// Init creates the directory layout and the config file (if missing).
-func (s *Store) Init(cfg Config) error {
+// Init creates the directory layout.
+func (s *Store) Init() error {
 	for _, d := range []string{s.Root, s.path("users"), s.path("repos")} {
 		if err := os.MkdirAll(d, 0o750); err != nil {
 			return err
 		}
-	}
-	if _, err := os.Stat(s.path("config")); errors.Is(err, fs.ErrNotExist) {
-		return s.WriteConfig(cfg)
 	}
 	return nil
 }
@@ -126,47 +126,19 @@ func (s *Store) Update(fn func() error) error {
 
 // --- config -----------------------------------------------------------------
 
-// LoadConfig reads <root>/config. Missing values get defaults.
+// LoadConfig returns the server settings.
 func (s *Store) LoadConfig() (Config, error) {
-	cfg := Config{Host: "localhost", SSHUser: "git", Port: 22}
-	lines, err := s.readLines("config")
-	if err != nil {
-		return cfg, err
-	}
-	for _, l := range lines {
-		k, v, ok := strings.Cut(l, "=")
-		if !ok {
-			return cfg, fmt.Errorf("config: bad line %q", l)
-		}
-		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
-		switch k {
-		case "host":
-			cfg.Host = v
-		case "user":
-			cfg.SSHUser = v
-		case "port":
-			p, err := strconv.Atoi(v)
-			if err != nil || p < 1 || p > 65535 {
-				return cfg, fmt.Errorf("config: bad port %q", v)
-			}
-			cfg.Port = p
-		default:
-			return cfg, fmt.Errorf("config: unknown key %q", k)
-		}
-	}
-	return cfg, nil
-}
-
-// WriteConfig replaces <root>/config.
-func (s *Store) WriteConfig(cfg Config) error {
+	cfg := s.Server
 	if cfg.SSHUser == "" {
 		cfg.SSHUser = "git"
 	}
 	if cfg.Port == 0 {
 		cfg.Port = 22
 	}
-	data := fmt.Sprintf("host=%s\nuser=%s\nport=%d\n", cfg.Host, cfg.SSHUser, cfg.Port)
-	return writeFileAtomic(s.path("config"), []byte(data), 0o640)
+	if cfg.Host == "" {
+		cfg.Host = "localhost"
+	}
+	return cfg, nil
 }
 
 // CloneURL returns the SSH clone URL of a repository.
@@ -544,6 +516,10 @@ func (s *Store) Repos() ([]string, error) {
 
 // CreateRepo creates an empty bare repository with "main" as default branch.
 func (s *Store) CreateRepo(name string) error {
+	return s.createRepo(name, "main")
+}
+
+func (s *Store) createRepo(name, head string) error {
 	n, err := names.NormalizeRepo(name)
 	if err != nil {
 		return err
@@ -558,7 +534,10 @@ func (s *Store) CreateRepo(name string) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 		return err
 	}
-	cmd := exec.Command("git", "init", "--quiet", "--bare", "--initial-branch=main", p)
+	if !branchRe.MatchString(head) {
+		return fmt.Errorf("invalid branch name %q", head)
+	}
+	cmd := exec.Command("git", "init", "--quiet", "--bare", "--initial-branch="+head, p)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git init: %v: %s", err, bytes.TrimSpace(out))
 	}
@@ -573,8 +552,12 @@ const AuthorizedKeysHeader = "# Managed by stabbur (stabbur sync-keys). Manual c
 // SyncAuthorizedKeys regenerates the authorized_keys file from users/*.keys.
 // Every key is bound to "stabbur serve <user>" so the user is known to stabbur.
 func (s *Store) SyncAuthorizedKeys() error {
-	if !safePathRe.MatchString(s.Bin) || !safePathRe.MatchString(s.Root) {
-		return fmt.Errorf("binary path %q and root %q must be absolute and contain only [A-Za-z0-9/._-]", s.Bin, s.Root)
+	if !safePathRe.MatchString(s.Bin) || (s.ConfigPath != "" && !safePathRe.MatchString(s.ConfigPath)) {
+		return fmt.Errorf("binary path %q and config path %q must be absolute and contain only [A-Za-z0-9/._-]", s.Bin, s.ConfigPath)
+	}
+	command := s.Bin
+	if s.ConfigPath != "" {
+		command += " --config " + s.ConfigPath
 	}
 	if s.AuthorizedKeys == "" {
 		return errors.New("no authorized_keys path configured")
@@ -591,7 +574,7 @@ func (s *Store) SyncAuthorizedKeys() error {
 			return err
 		}
 		for _, k := range keys {
-			fmt.Fprintf(&b, "command=\"%s --root %s serve %s\",restrict,pty %s\n", s.Bin, s.Root, u, k)
+			fmt.Fprintf(&b, "command=\"%s serve %s\",restrict,pty %s\n", command, u, k)
 		}
 	}
 	if err := os.MkdirAll(filepath.Dir(s.AuthorizedKeys), 0o700); err != nil {
